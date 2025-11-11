@@ -18,35 +18,51 @@ declare(strict_types=1);
 namespace Causal\Oidc\Service;
 
 use Causal\Oidc\Event\GetAuthorizationUrlEvent;
+use Causal\Oidc\Factory\GenericOAuthProviderFactory;
 use Causal\Oidc\Factory\OAuthProviderFactoryInterface;
-use Causal\Oidc\OidcConfiguration;
 use GuzzleHttp\RequestOptions;
 use League\OAuth2\Client\Grant\AuthorizationCode;
-use League\OAuth2\Client\Grant\ClientCredentials;
 use League\OAuth2\Client\Grant\Password;
-use League\OAuth2\Client\Grant\RefreshToken;
 use League\OAuth2\Client\Provider\AbstractProvider;
 use League\OAuth2\Client\Provider\Exception\IdentityProviderException;
 use League\OAuth2\Client\Provider\ResourceOwnerInterface;
-use League\OAuth2\Client\Token\AccessToken;
 use League\OAuth2\Client\Token\AccessTokenInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use RuntimeException;
 use TYPO3\CMS\Core\Http\RequestFactory;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
+use League\OAuth2\Client\Token\AccessToken;
 
 /**
  * Class OAuthService.
  */
 class OAuthService
 {
+    /**
+     * @var array
+     */
+    protected array $settings = [];
+
     protected ?AbstractProvider $provider = null;
 
     public function __construct(
         private readonly EventDispatcherInterface $eventDispatcher,
-        protected OidcConfiguration $settings
     ) {}
+
+
+    /**
+     * Sets the settings.
+     *
+     * @param array $settings
+     * @return $this
+     */
+    public function setSettings(array $settings): self
+    {
+        $this->settings = $settings;
+
+        return $this;
+    }
 
     /**
      * Returns the authorization URL.
@@ -85,11 +101,10 @@ class OAuthService
      */
     public function getAccessToken(
         string $codeOrUsername,
-        #[\SensitiveParameter]
-        ?string $password = null,
-        #[\SensitiveParameter]
-        ?string $codeVerifier = null
-    ): AccessToken {
+        #[\SensitiveParameter] ?string $password = null,
+        #[\SensitiveParameter] ?string $codeVerifier = null
+    ): AccessToken
+    {
         if ($password === null) {
             $options = [
                 'code' => $codeOrUsername,
@@ -113,7 +128,7 @@ class OAuthService
      */
     public function getAccessTokenForClient(): AccessTokenInterface
     {
-        return $this->getProvider()->getAccessToken(new ClientCredentials());
+        return $this->getProvider()->getAccessToken('client_credentials');
     }
 
     /**
@@ -129,19 +144,19 @@ class OAuthService
      */
     public function getAccessTokenWithRequestPathAuthentication(string $username, #[\SensitiveParameter] string $password): ?AccessToken
     {
-        $url = $this->settings->endpointAuthorize . '?' . http_build_query([
-            'response_type' => 'code',
-            'client_id' => $this->settings->oidcClientKey,
-            'scope' => $this->settings->oidcClientScopes,
-            'redirect_uri' => $this->getRedirectUrl(),
-        ]);
+        $url = $this->settings['oidcEndpointAuthorize'] . '?' . http_build_query([
+                'response_type' => 'code',
+                'client_id' => $this->settings['oidcClientKey'],
+                'scope' => $this->settings['oidcClientScopes'],
+                'redirect_uri' => $this->getRedirectUrl(),
+            ]);
 
         $result = GeneralUtility::makeInstance(RequestFactory::class)->request(
             'GET',
             $url,
             [
                 RequestOptions::AUTH => [$username, $password],
-                RequestOptions::ALLOW_REDIRECTS => false,
+                RequestOptions::ALLOW_REDIRECTS => false
             ]
         );
 
@@ -182,17 +197,17 @@ class OAuthService
      */
     public function revokeToken(AccessToken $token): bool
     {
-        if (!$this->settings->endpointRevoke) {
+        if (empty($this->settings['oidcEndpointRevoke'])) {
             return false;
         }
 
         $provider = $this->getProvider();
         $request = $provider->getRequest(
             AbstractProvider::METHOD_POST,
-            $this->settings->endpointRevoke,
+            $this->settings['oidcEndpointRevoke'],
             [
                 'headers' => [
-                    'Authorization' => 'Basic ' . base64_encode($this->settings->oidcClientKey . ':' . $this->settings->oidcClientSecret),
+                    'Authorization' => 'Basic ' . base64_encode($this->settings['oidcClientKey'] . ':' . $this->settings['oidcClientSecret']),
                     'Content-Type' => 'application/x-www-form-urlencoded',
                 ],
                 'body' => 'token=' . $token->getToken(),
@@ -208,22 +223,25 @@ class OAuthService
     protected function getProvider(): AbstractProvider
     {
         if ($this->provider === null) {
-            if (!is_a($this->settings->oauthProviderFactory, OAuthProviderFactoryInterface::class, true)) {
+            $factoryClass = $this->settings['oauthProviderFactory'] ?: GenericOAuthProviderFactory::class;
+            if (!is_a($factoryClass, OAuthProviderFactoryInterface::class, true)) {
                 throw new RuntimeException('OAuth provider factory class must implement the OAuthProviderFactoryInterface', 1652689564769);
             }
 
             $settings = $this->settings;
-            $settings->oidcRedirectUri = $this->getRedirectUrl();
+            $settings['oidcRedirectUri'] = $this->getRedirectUrl();
 
-            $factory = GeneralUtility::makeInstance($this->settings->oauthProviderFactory);
+            /** @var OAuthProviderFactoryInterface $factory */
+            $factory = GeneralUtility::makeInstance($factoryClass);
             $this->provider = $factory->create($settings);
         }
 
         return $this->provider;
     }
 
-    public function getFreshAccessToken(string $serializedToken): ?AccessToken
+    public function getFreshAccessToken(): ?AccessToken
     {
+        $serializedToken = $this->settings['access_token'];
         $options = json_decode($serializedToken, true);
         if (empty($serializedToken) || empty($options)) {
             // Invalid token
@@ -231,18 +249,17 @@ class OAuthService
         }
         $accessToken = new AccessToken($options);
 
-        if (!$accessToken->hasExpired()) {
-            return $accessToken;
-        }
+        if ($accessToken->hasExpired()) {
+            try {
+                $newAccessToken = $this->getProvider()->getAccessToken('refresh_token', [
+                    'refresh_token' => $accessToken->getRefreshToken(),
+                ]);
 
-        try {
-            $newAccessToken = $this->getProvider()->getAccessToken(new RefreshToken(), [
-                'refresh_token' => $accessToken->getRefreshToken(),
-            ]);
-            return $newAccessToken;
-        } catch (IdentityProviderException $e) {
-            // TODO: log problem
-            return null;
+                // TODO
+            } catch (IdentityProviderException $e) {
+                // TODO: log problem
+                return null;
+            }
         }
 
         return $accessToken;
@@ -250,6 +267,6 @@ class OAuthService
 
     protected function getRedirectUrl(): string
     {
-        return $this->settings->oidcRedirectUri ?: GeneralUtility::getIndpEnv('TYPO3_SITE_URL');
+        return $this->settings['oidcRedirectUri'] ?: GeneralUtility::getIndpEnv('TYPO3_SITE_URL');
     }
 }

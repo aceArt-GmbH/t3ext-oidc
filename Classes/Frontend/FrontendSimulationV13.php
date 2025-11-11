@@ -14,6 +14,7 @@ use TYPO3\CMS\Core\Routing\SiteMatcher;
 use TYPO3\CMS\Core\Routing\SiteRouteResult;
 use TYPO3\CMS\Core\Site\Entity\Site;
 use TYPO3\CMS\Core\Site\Entity\SiteInterface;
+use TYPO3\CMS\Core\TypoScript\FrontendTypoScript;
 use TYPO3\CMS\Core\TypoScript\FrontendTypoScriptFactory;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Frontend\Aspect\PreviewAspect;
@@ -23,6 +24,9 @@ use TYPO3\CMS\Frontend\Page\PageInformationFactory;
 
 class FrontendSimulationV13 extends FrontendSimulationV12
 {
+
+    public function __construct(public FrontendTypoScriptFactory $frontendTypoScriptFactory) {}
+
     public function getTSFE(ServerRequestInterface $originalRequest): TypoScriptFrontendController
     {
         return GeneralUtility::makeInstance(TypoScriptFrontendController::class);
@@ -56,15 +60,14 @@ class FrontendSimulationV13 extends FrontendSimulationV12
                     /** @var PhpFrontend $cache */
                     $cache = $cacheManager->getCache('typoscript');
 
-                    $frontendTypoScriptFactory = GeneralUtility::makeInstance(FrontendTypoScriptFactory::class);
-                    $frontendTypoScript = $frontendTypoScriptFactory->createSettingsAndSetupConditions(
+                    $frontendTypoScript = $this->frontendTypoScriptFactory->createSettingsAndSetupConditions(
                         $site,
                         $pageInformation->getSysTemplateRows(),
                         // $originalRequest does not contain site ...
                         $expressionMatcherVariables,
                         $cache,
                     );
-                    $frontendTypoScript = $frontendTypoScriptFactory->createSetupConfigOrFullSetup(
+                    $frontendTypoScript = $this->frontendTypoScriptFactory->createSetupConfigOrFullSetup(
                         true,
                         $frontendTypoScript,
                         $site,

@@ -1,17 +1,5 @@
 # OpenID Connect integration for TYPO3 - changelog
 
-## Version 5.x.x
-
-- Breaking: Dropped support for TYPO3 11 LTS and PHP < 8.2
-- Breaking: Introduced OidcConfiguration class to represent extension configuration.
-  Default values of endpoints have been removed. Please validate your configuration during upgrade.
-- Breaking: Dropped direct felogin-integration (via event).
-  Please use the `OidcLinkViewHelper` instead, if you previously relied on the `{openidConnectUri}` variable in your template.
-- Breaking: Move OIDC Login Plugin from "list_type" to real content type.
-- Feature: Added extension setting `enablePasswordCredentials` to disable password-authentication.
-- Method `getFreshAccessToken()` now actually returns the fresh access token.
-
-
 ## Version 4.0.0
 
 - Breaking: Existing fe_users are not looked up by their username anymore.

@@ -1,5 +1,4 @@
 <?php
-
 defined('TYPO3') or die();
 
 $tempColumns = [
@@ -9,7 +8,7 @@ $tempColumns = [
         'config' => [
             'type' => 'input',
             'size' => 30,
-        ],
+        ]
     ],
 ];
 

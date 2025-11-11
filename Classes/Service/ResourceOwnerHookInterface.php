@@ -22,6 +22,7 @@ namespace Causal\Oidc\Service;
  */
 interface ResourceOwnerHookInterface
 {
+
     /**
      * Post-process for the user record (which is already persisted to the database).
      * The full record will automatically get reloaded from database after the hook
@@ -30,6 +31,7 @@ interface ResourceOwnerHookInterface
      * @param string $context The TYPO3 context (either 'BE' or 'FE')
      * @param array $user TYPO3 user record
      * @param array $data OpenID Connect data
+     * @return void
      */
     public function postProcessUser(string $context, array $user, array $data): void;
 

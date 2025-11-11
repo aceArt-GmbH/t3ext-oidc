@@ -5,14 +5,12 @@ declare(strict_types=1);
 namespace Causal\Oidc\Service;
 
 use Causal\Oidc\AuthenticationContext;
-use Causal\Oidc\OidcConfiguration;
 use InvalidArgumentException;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Message\UriInterface;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerAwareTrait;
-use TYPO3\CMS\Core\Http\NormalizedParams;
-use TYPO3\CMS\Core\Http\RedirectResponse;
+use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
 use TYPO3\CMS\Core\Http\Uri;
 use TYPO3\CMS\Core\Site\Entity\SiteLanguage;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
@@ -21,11 +19,20 @@ class OpenIdConnectService implements LoggerAwareInterface
 {
     use LoggerAwareTrait;
 
-    public function __construct(
-        protected OAuthService $OAuthService,
-        protected AuthenticationContextService $authenticationContextService,
-        protected OidcConfiguration $config
-    ) {}
+    protected OAuthService $OAuthService;
+
+    protected ?AuthenticationContext $authContext = null;
+
+    /**
+     * Global extension configuration
+     */
+    protected array $config;
+
+    public function __construct(OAuthService $OAuthService, array $config = [])
+    {
+        $this->OAuthService = $OAuthService;
+        $this->config = $config ?: GeneralUtility::makeInstance(ExtensionConfiguration::class)->get('oidc') ?? [];
+    }
 
     public function isAuthenticationRequest(ServerRequestInterface $request): bool
     {
@@ -40,11 +47,18 @@ class OpenIdConnectService implements LoggerAwareInterface
         if ($request) {
             $loginUrl = GeneralUtility::getIndpEnv('TYPO3_REQUEST_URL');
             $redirectUrl = $request->getParsedBody()['redirect_url'] ?? $request->getQueryParams()['redirect_url'] ?? '';
+            
+            // TYPO3 v13
+            if (class_exists(\TYPO3\CMS\Core\Crypto\HashService::class)) {
+                $hash = GeneralUtility::makeInstance(\TYPO3\CMS\Core\Crypto\HashService::class)->hmac($loginUrl . $redirectUrl, 'oidc');
+            } else {
+                $hash = GeneralUtility::hmac($loginUrl . $redirectUrl, 'oidc');
+            }
 
             $query = GeneralUtility::implodeArrayForUrl('', [
                 'login_url' => $loginUrl,
                 'redirect_url' => $redirectUrl,
-                'validation_hash' => $this->calculateUrlHash($loginUrl . $redirectUrl),
+                'validation_hash' => $hash,
             ]);
 
             $language = $request->getAttribute('language', $request->getAttribute('site')->getDefaultLanguage());
@@ -55,97 +69,92 @@ class OpenIdConnectService implements LoggerAwareInterface
         return null;
     }
 
-    /**
-     * Generate an authentication context for a given frontend request
-     * The login URL has to be provided as login_url query parameter in the
-     * given request.
-     * A redirect URL may be provided either as part of the login URL or as
-     * a separate redirect_url query parameter. If the login URL contains a
-     * redirect URL already, the separate redirect_url query parameter will
-     * not get evaluated.
-     * If the login URL does not contain a redirect_url query parameter and
-     * a separate redirect_url is provided within the requet, the redirect
-     * URL will be added to the login URL. There will be no cHash though.
-     *
-     * The login URL and the optional redirect URL need to be signed with a
-     * validation hash, provided as the validation_hash parameter of the
-     * given request.
-     */
     public function generateAuthenticationContext(ServerRequestInterface $request, array $authorizationUrlOptions = []): AuthenticationContext
     {
-        if (!$this->config->oidcClientKey
-            || !$this->config->oidcClientSecret
-            || !$this->config->endpointAuthorize
-            || !$this->config->endpointToken
+        if (empty($this->config['oidcClientKey'])
+            || empty($this->config['oidcClientSecret'])
+            || empty($this->config['oidcEndpointAuthorize'])
+            || empty($this->config['oidcEndpointToken'])
         ) {
             throw new InvalidArgumentException('Missing extension configuration', 1715775147);
         }
 
         $loginUrl = $request->getQueryParams()['login_url'] ?? '';
-        if (!GeneralUtility::isValidUrl($loginUrl)) {
-            throw new InvalidArgumentException('Missing or invalid login_url: ' . $loginUrl, 1759845557572);
-        }
         $redirectUrl = $request->getQueryParams()['redirect_url'] ?? '';
         $hash = $request->getQueryParams()['validation_hash'] ?? '';
-
-        if ($this->calculateUrlHash($loginUrl . $redirectUrl) !== $hash) {
+        // TYPO3 v13
+        if (class_exists(\TYPO3\CMS\Core\Crypto\HashService::class)) {
+            $calculatedHash = GeneralUtility::makeInstance(\TYPO3\CMS\Core\Crypto\HashService::class)->hmac($loginUrl . $redirectUrl, 'oidc');
+        } else {
+            $calculatedHash = GeneralUtility::hmac($loginUrl . $redirectUrl, 'oidc');
+        }
+        if (($loginUrl || $redirectUrl) && $calculatedHash !== $hash) {
             throw new InvalidArgumentException('Invalid query string', 1719003567);
         }
 
-        // Add logintype to login URL
-        $loginUrlParams = ['logintype' => 'login'];
-        if ($redirectUrl != '' && !str_contains($loginUrl, 'redirect_url=')) {
-            $loginUrlParams['redirect_url'] = $redirectUrl;
-        }
-        $loginUrl = \GuzzleHttp\Psr7\Uri::withQueryValues(new Uri($loginUrl), $loginUrlParams)->__toString();
-
-        $authContext = $this->buildAuthenticationContext($request, $authorizationUrlOptions, $loginUrl);
-        $this->logger->debug('Generated new Authentication Context', ['authContext' => $authContext]);
-
-        return $authContext;
-    }
-
-    public function buildAuthenticationContext(
-        ServerRequestInterface $request,
-        array $authorizationUrlOptions = [],
-        string $loginUrl = '',
-    ): AuthenticationContext {
         $requestId = $this->getUniqueId();
         $codeVerifier = null;
-        if ($this->config->enableCodeVerifier) {
+        if ($this->config['enableCodeVerifier']) {
             $codeVerifier = $this->generateCodeVerifier();
             $codeChallenge = $this->convertVerifierToChallenge($codeVerifier);
             $authorizationUrlOptions = array_merge($authorizationUrlOptions, $this->getCodeChallengeOptions($codeChallenge));
         }
 
+        $this->OAuthService->setSettings($this->config);
+
         $authorizationUrl = $this->OAuthService->getAuthorizationUrl($request, $authorizationUrlOptions);
         $state = $this->OAuthService->getState();
 
-        $normalizedParams = $request->getAttribute('normalizedParams');
-        $isHttps = $normalizedParams instanceof NormalizedParams && $normalizedParams->isHttps();
-
-        return new AuthenticationContext(
+        $this->authContext = new AuthenticationContext(
             $state,
-            $loginUrl,
+            (string)$this->getLoginUrlForContext($loginUrl),
             $authorizationUrl,
             $requestId,
-            $isHttps,
+            $redirectUrl,
             $codeVerifier
         );
+
+        $this->logger->debug('Generated new Authentication Context', ['authContext' => $this->authContext]);
+
+        return $this->authContext;
     }
 
-    public function getAuthorizationRedirect(AuthenticationContext $authContext)
+    public function setAuthenticationContext(AuthenticationContext $authContext): void
     {
-        $url = new Uri($authContext->authorizationUrl);
-        $cookie = $this->authenticationContextService->getCookieForAuthenticationContext($authContext);
-        return GeneralUtility::makeInstance(RedirectResponse::class, $url)
-            ->withAddedHeader('Set-Cookie', (string)$cookie);
+        $this->authContext = $authContext;
     }
 
-    public function getFinalLoginUrl(AuthenticationContext $authenticationContext, string $code): UriInterface
+    public function getAuthenticationContext(): ?AuthenticationContext
     {
-        $loginUrl = new Uri($authenticationContext->loginUrl);
-        return \GuzzleHttp\Psr7\Uri::withQueryValue($loginUrl, 'tx_oidc[code]', $code);
+        return $this->authContext;
+    }
+
+    public function getFinalLoginUrl(string $code): Uri
+    {
+        $loginUrlParams = [
+            'logintype' => 'login',
+            'tx_oidc' => ['code' => $code],
+        ];
+        if ($this->authContext->redirectUrl && !str_contains($this->authContext->getLoginUrl(), 'redirect_url=')) {
+            $loginUrlParams['redirect_url'] = $this->authContext->redirectUrl;
+        }
+        $loginUrl = new Uri($this->authContext->getLoginUrl());
+
+        $query = $loginUrl->getQuery() . GeneralUtility::implodeArrayForUrl('', $loginUrlParams);
+
+        return $loginUrl->withQuery(ltrim($query, '&'));
+    }
+
+    protected function getLoginUrlForContext(string $loginUrl): Uri
+    {
+        $loginUrl = new Uri($loginUrl);
+
+        // filter query string
+        $queryParts = array_filter(explode('&', $loginUrl->getQuery()), function ($k) {
+            return $k !== 'logintype' && $k !== 'tx_oidc[code]';
+        }, ARRAY_FILTER_USE_KEY);
+
+        return $loginUrl->withQuery(implode('&', $queryParts));
     }
 
     /**
@@ -184,18 +193,6 @@ class OpenIdConnectService implements LoggerAwareInterface
 
     protected function getAuthenticationUrlRoutePath(SiteLanguage $language): string
     {
-        return $language->getBase()->getPath() . $this->config->authenticationUrlRoute;
-    }
-
-    protected function calculateUrlHash(string $value): string
-    {
-        if (class_exists(\TYPO3\CMS\Core\Crypto\HashService::class)) {
-            // TYPO3 v13
-            $calculatedHash = GeneralUtility::makeInstance(\TYPO3\CMS\Core\Crypto\HashService::class)->hmac($value, 'oidc');
-        } else {
-            // TYPO3 v12
-            $calculatedHash = GeneralUtility::hmac($value, 'oidc');
-        }
-        return $calculatedHash;
+        return $language->getBase()->getPath() . ($this->config['authenticationUrlRoute'] ?? 'oidc/authentication');
     }
 }

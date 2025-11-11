@@ -5,10 +5,14 @@ services:
     public: false
 
   Causal\Oidc\:
-    resource: '../Classes/*'
+    resource: "../Classes/*"
 
-  Causal\Oidc\Service\AuthenticationService:
-    public: true
+  Causal\Oidc\EventListener\FrontendLoginEventListener:
+    tags:
+      - name: event.listener
+        identifier: "causal/oidc"
+        method: "modifyLoginFormView"
+        event: TYPO3\CMS\FrontendLogin\Event\ModifyLoginFormViewEvent
 
   Causal\Oidc\Service\OAuthService:
     public: true
@@ -22,25 +26,17 @@ services:
   Causal\Oidc\Factory\GenericOAuthProviderFactory:
     public: true
 
-  Causal\Oidc\OidcConfiguration:
-    public: true
-
   Causal\Oidc\EventListener\ProcessRequestTokenListener:
     tags:
       - name: event.listener
-        identifier: 'causal/oidc-request-token'
+        identifier: "causal/oidc-request-token"
         event: TYPO3\CMS\Core\Authentication\Event\BeforeRequestTokenProcessedEvent
 
   Causal\Oidc\EventListener\GetAuthorizationUrlSetLanguageEventListener:
     tags:
       - name: event.listener
-        identifier: 'causal/oidc-get-authorization-url-set-language'
+        identifier: "causal/oidc-get-authorization-url-set-language"
         event: Causal\Oidc\Event\GetAuthorizationUrlEvent
 
-
-
-  # Causal\Oidc\Frontend\FrontendSimulationV13 instantiates two internal core classes via GeneralUtility::makeInstance
-  TYPO3\CMS\Frontend\Page\PageInformationFactory:
-    public: true
-  TYPO3\CMS\Core\TypoScript\FrontendTypoScriptFactory:
+  Causal\Oidc\Frontend\FrontendSimulationV13:
     public: true

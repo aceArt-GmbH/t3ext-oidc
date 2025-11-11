@@ -12,8 +12,8 @@ class GetAuthorizationUrlSetLanguageEventListener
     public function __invoke(GetAuthorizationUrlEvent $event): void
     {
         $settings = $event->settings;
-        $languageOption = $settings->authorizeLanguageParameter;
-        if (!$languageOption) {
+        $languageOption = $settings['oidcAuthorizeLanguageParameter'] ?? null;
+        if (empty($languageOption)) {
             return;
         }
 
@@ -22,7 +22,10 @@ class GetAuthorizationUrlSetLanguageEventListener
         if ($request) {
             /** @var SiteLanguage $siteLanguage */
             $siteLanguage = $request->getAttribute('language', $request->getAttribute('site')->getDefaultLanguage());
-            $language = $siteLanguage->getLocale()->getLanguageCode();
+            // fallback for TYPO3 v11
+            $language = is_object($siteLanguage->getLocale())
+                ? $siteLanguage->getLocale()->getLanguageCode()
+                : $siteLanguage->getTwoLetterIsoCode();
         }
         $event->options[$languageOption] = $language;
     }

@@ -25,18 +25,17 @@ use Causal\Oidc\Event\AuthenticationProcessMappingEvent;
 use Causal\Oidc\Event\ModifyResourceOwnerEvent;
 use Causal\Oidc\Event\ModifyUserEvent;
 use Causal\Oidc\Frontend\FrontendSimulationInterface;
+use Causal\Oidc\Frontend\FrontendSimulationV11;
 use Causal\Oidc\Frontend\FrontendSimulationV12;
 use Causal\Oidc\Frontend\FrontendSimulationV13;
-use Causal\Oidc\OidcConfiguration;
 use InvalidArgumentException;
 use League\OAuth2\Client\Provider\Exception\IdentityProviderException;
-use League\OAuth2\Client\Provider\ResourceOwnerInterface;
 use League\OAuth2\Client\Token\AccessToken;
 use LogicException;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use RuntimeException;
-use TYPO3\CMS\Core\Context\Context;
+use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
 use TYPO3\CMS\Core\Crypto\PasswordHashing\InvalidPasswordHashException;
 use TYPO3\CMS\Core\Crypto\PasswordHashing\PasswordHashFactory;
 use TYPO3\CMS\Core\Database\Connection;
@@ -48,6 +47,7 @@ use TYPO3\CMS\Core\Http\ServerRequestFactory;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Frontend\ContentObject\ContentObjectRenderer;
+use TYPO3\CMS\Core\Context\Context;
 use UnexpectedValueException;
 
 /**
@@ -65,10 +65,20 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
      */
     private const STATUS_AUTHENTICATION_FAILURE_CONTINUE = 100;
 
-    public function __construct(
-        protected OidcConfiguration $config,
-        protected AuthenticationContextService $authenticationContextService,
-    ) {}
+    /**
+     * Global extension configuration
+     *
+     * @var array
+     */
+    protected array $config;
+
+    /**
+     * AuthenticationService constructor.
+     */
+    public function __construct()
+    {
+        $this->config = GeneralUtility::makeInstance(ExtensionConfiguration::class)->get('oidc') ?? [];
+    }
 
     /**
      * Finds a user.
@@ -87,14 +97,14 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
         $code = $params['code'] ?? null;
         if ($code !== null) {
             $codeVerifier = null;
-            if ($this->config->enableCodeVerifier) {
-                $authContext = $this->authenticationContextService->resolveAuthenticationContext($request);
+            if ($this->config['enableCodeVerifier']) {
+                $authContext = GeneralUtility::makeInstance(OpenIdConnectService::class)->getAuthenticationContext();
                 if ($authContext) {
                     $codeVerifier = $authContext->codeVerifier;
                 }
             }
             $user = $this->authenticateWithAuthorizationCode($code, $codeVerifier);
-        } elseif ($this->config->enablePasswordCredentials) {
+        } else {
             $event = new AuthenticationPreUserEvent($this->login, $this);
             $eventDispatcher->dispatch($event);
             if (!$event->shouldProcess) {
@@ -139,6 +149,7 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
         $this->logger->debug('Initializing OpenID Connect service');
 
         $service = GeneralUtility::makeInstance(OAuthService::class);
+        $service->setSettings($this->config);
 
         // Try to get an access token using the authorization code grant
         try {
@@ -176,10 +187,11 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
 
         /** @var OAuthService $service */
         $service = GeneralUtility::makeInstance(OAuthService::class);
+        $service->setSettings($this->config);
 
         $accessToken = '';
         try {
-            if ($this->config->useRequestPathAuthentication) {
+            if ($this->config['oidcUseRequestPathAuthentication']) {
                 $this->logger->debug('Retrieving an access token using request path authentication');
                 $accessToken = $service->getAccessTokenWithRequestPathAuthentication($username, $password);
             } else {
@@ -207,41 +219,58 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
     /**
      * Looks up a TYPO3 user from an access token.
      *
-     * @param OAuthService $oidcService
+     * @param OAuthService $service
      * @param AccessToken $accessToken
      * @return array|bool
      */
-    protected function getUserFromAccessToken(OAuthService $oidcService, AccessToken $accessToken): bool|array
+    protected function getUserFromAccessToken(OAuthService $service, AccessToken $accessToken): bool|array
     {
-        $this->logger->debug('Retrieving resource owner');
-        try {
-            $resourceOwnerObject = $oidcService->getResourceOwner($accessToken);
-            $this->logger->debug('Resource owner retrieved', ['resourceOwner' => $resourceOwnerObject]);
-        } catch (IdentityProviderException $e) {
-            $this->logger->error('Could not retrieve resource owner', ['exception' => $e]);
-            return false;
+        // Using the access token, we may look up details about the resource owner
+        if ($this->config['oidcEndpointUserInfo'] !== '') {
+            try {
+                $this->logger->debug('Retrieving resource owner');
+                $resourceOwner = $service->getResourceOwner($accessToken)->toArray();
+                $this->logger->debug('Resource owner retrieved', $resourceOwner);
+            } catch (IdentityProviderException $e) {
+                $this->logger->error('Could not retrieve resource owner', ['exception' => $e]);
+                return false;
+            }
+        } else {
+            $this->logger->debug('UserInfo Endpoint is not set, retrieve resource owner from JSON Web Token');
+            $jwt = $accessToken->getToken();
+            $jwtDecoded = base64_decode(str_replace('_', '/', str_replace('-', '+', explode('.', $jwt)[1])));
+            $resourceOwner = json_decode($jwtDecoded, true);
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                $this->logger->error('Could not retrieve resource owner from JSON Web Token', ['Failed to parse JSON response: %s' => json_last_error_msg()]);
+                return false;
+            }
         }
 
-        if (!$resourceOwnerObject->getId()) {
-            $this->logger->error('No identifier (like sub) found in resource owner, revoking access token');
+        if (empty($resourceOwner['sub'])) {
+            $this->logger->error('No "sub" found in resource owner, revoking access token');
             try {
-                $oidcService->revokeToken($accessToken);
+                $service->revokeToken($accessToken);
             } catch (IdentityProviderException $e) {
                 $this->logger->error('Could not revoke token', ['exception' => $e]);
                 return false;
             }
             throw new RuntimeException(
-                'Resource owner does not have a valid sub part: ' . json_encode($resourceOwnerObject->toArray())
+                'Resource owner does not have a sub part: ' . json_encode($resourceOwner)
                     . '. Your access token has been revoked. Please try again.',
                 1490086626
             );
         }
 
-        $user = $this->convertResourceOwner($resourceOwnerObject, $accessToken);
+        $event = new ModifyResourceOwnerEvent($resourceOwner, $this);
+        /** @var EventDispatcherInterface $eventDispatcher */
+        $eventDispatcher = GeneralUtility::makeInstance(EventDispatcherInterface::class);
+        $eventDispatcher->dispatch($event);
 
-        if ($this->config->revokeAccessTokenAfterLogin) {
+        $user = $this->convertResourceOwner($event->getResourceOwner());
+
+        if ($this->config['oidcRevokeAccessTokenAfterLogin']) {
             try {
-                $oidcService->revokeToken($accessToken);
+                $service->revokeToken($accessToken);
             } catch (IdentityProviderException $e) {
                 $this->logger->error('Could not revoke token', ['exception' => $e]);
             }
@@ -275,16 +304,13 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
     /**
      * Converts a resource owner into a TYPO3 Frontend user.
      *
+     * @param array $info
      * @return array|bool
      */
-    protected function convertResourceOwner(ResourceOwnerInterface $resourceOwnerObject, AccessToken $accessToken): bool|array
+    protected function convertResourceOwner(array $info): bool|array
     {
         /** @var EventDispatcherInterface $eventDispatcher */
         $eventDispatcher = GeneralUtility::makeInstance(EventDispatcherInterface::class);
-
-        $event = new ModifyResourceOwnerEvent($resourceOwnerObject->toArray(), $this, $accessToken);
-        $eventDispatcher->dispatch($event);
-        $info = $event->getResourceOwner();
 
         $mode = $this->authInfo['loginType'];
         $userTable = $this->db_user['table'];
@@ -295,11 +321,11 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
         $queryBuilder->getRestrictions()->removeAll();
 
         $userFetchConditions = [
-            $queryBuilder->expr()->in(
-                'pid',
-                $queryBuilder->createNamedParameter($this->config->usersStoragePids, Connection::PARAM_INT_ARRAY)
-            ),
-            $queryBuilder->expr()->eq('tx_oidc', $queryBuilder->createNamedParameter($resourceOwnerObject->getId())),
+            $queryBuilder->expr()->in('pid', $queryBuilder->createNamedParameter(
+                GeneralUtility::intExplode(',', $this->config['usersStoragePid']),
+                Connection::PARAM_INT_ARRAY
+            )),
+            $queryBuilder->expr()->eq('tx_oidc', $queryBuilder->createNamedParameter($info['sub'])),
         ];
 
         $event = new AuthenticationFetchUserEvent($info, $userFetchConditions, $queryBuilder, $this);
@@ -312,19 +338,23 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
             ->executeQuery()
             ->fetchAssociative();
 
-        if (!empty($row) && $row['deleted'] && !$this->config->undeleteFrontendUsers) {
+        $reEnableUser = (bool)$this->config['reEnableFrontendUsers'];
+        $undeleteUser = (bool)$this->config['undeleteFrontendUsers'];
+        $frontendUserMustExistLocally = (bool)$this->config['frontendUserMustExistLocally'];
+
+        if (!empty($row) && $row['deleted'] && !$undeleteUser) {
             // User was manually deleted, it should not get automatically restored
             $this->logger->info('User was manually deleted, denying access', ['user' => $row]);
 
             return false;
         }
-        if (!empty($row) && $row['disable'] && !$this->config->reEnableFrontendUsers) {
+        if (!empty($row) && $row['disable'] && !$reEnableUser) {
             // User was manually disabled, it should not get automatically re-enabled
             $this->logger->info('User was manually disabled, denying access', ['user' => $row]);
 
             return false;
         }
-        if (empty($row) && $this->config->frontendUserMustExistLocally) {
+        if (empty($row) && $frontendUserMustExistLocally) {
             // User does not exist locally, it should not be created on-the-fly
             $this->logger->info('User does not exist locally, denying access', ['info' => $info]);
 
@@ -336,7 +366,7 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
             $info,
             $row ?: [],
             [
-                'tx_oidc' => $resourceOwnerObject->getId(),
+                'tx_oidc' => $info['sub'],
                 'deleted' => 0,
                 'disable' => 0,
             ]
@@ -349,7 +379,7 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
         }
 
         $newUserGroups = [];
-        $defaultUserGroups = GeneralUtility::intExplode(',', $this->config->usersDefaultGroup);
+        $defaultUserGroups = GeneralUtility::intExplode(',', $this->config['usersDefaultGroup']);
 
         if (!empty($row['usergroup'])) {
             $currentUserGroups = GeneralUtility::intExplode(',', $row['usergroup'], true);
@@ -464,11 +494,11 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
             }
             $this->logger->info('New user detected, creating a TYPO3 user');
             $data = array_merge($data, [
-                'pid' => $this->config->usersStoragePids[0],
+                'pid' => GeneralUtility::intExplode(',', $this->config['usersStoragePid'], true)[0],
                 'usergroup' => implode(',', $newUserGroups),
                 'crdate' => GeneralUtility::makeInstance(Context::class)->getPropertyFromAspect('date', 'timestamp'),
-                'tx_oidc' => $resourceOwnerObject->getId(),
-                'password' => $this->generatePassword($mode),
+                'tx_oidc' => $info['sub'],
+                'password' => $this->generatePassword(),
             ]);
 
             $event = new ModifyUserEvent($data, $this, $info);
@@ -623,7 +653,7 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
         // Constant by default
         $mappedValue = $value;
 
-        if (preg_match('`<([^$]*)>`', $value)) {    // OIDC attribute
+        if (preg_match("`<([^$]*)>`", $value)) {    // OIDC attribute
             $sections = !str_contains($value, '//')
                 ? [$value]
                 : GeneralUtility::trimExplode('//', $value, true);
@@ -702,22 +732,21 @@ class AuthenticationService extends \TYPO3\CMS\Core\Authentication\Authenticatio
         $typo3Version = (new Typo3Version())->getMajorVersion();
         if ($typo3Version === 13) {
             $feSim = GeneralUtility::makeInstance(FrontendSimulationV13::class);
-        } else {
+        } elseif ($typo3Version === 12) {
             $feSim = GeneralUtility::makeInstance(FrontendSimulationV12::class);
+        } else {
+            $feSim = GeneralUtility::makeInstance(FrontendSimulationV11::class);
         }
         return $feSim;
     }
 
-    /**
-     * @param string $mode Must either be 'FE' or 'BE'
-     */
-    protected function generatePassword(string $mode): string
+    protected function generatePassword(): string
     {
         $password = substr(str_shuffle('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$'), 0, 20);
 
         $passwordHashFactory = GeneralUtility::makeInstance(PasswordHashFactory::class);
         try {
-            $objInstanceSaltedPW = $passwordHashFactory->getDefaultHashInstance($mode);
+            $objInstanceSaltedPW = $passwordHashFactory->getDefaultHashInstance($this->authInfo['loginType']);
         } catch (InvalidPasswordHashException) {
             return '';
         }

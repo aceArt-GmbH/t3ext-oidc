@@ -13,6 +13,36 @@ Examples of such identity provider software or services are:
 - Keycloak
 - Authentik
 
+## Pre-configuration for Swiss Alpine Club
+
+The extension is preconfigured to work with the
+[WSO2 Identity Server](https://wso2.com/identity-and-access-management/) from
+the Swiss Alpine Club, but may be used with any OpenID Connect identity server as well.
+
+If you are a Swiss Alpine Club section, be sure to get in touch with Bern in
+order to get your dedicated private key and secret.
+
+
+## Default frontend login box
+
+This extension integrates with the system extension 'felogin', if it is installed.
+
+This Fluid markup can be used to include a link to the authentication endpoint of
+the identity provider.
+
+```html
+<f:if condition="{openidConnectUri}">
+    <f:then>
+        <a href="{openidConnectUri}" rel="nofollow" class="btn btn-default"><span class="fa fa-openid"></span> OpenID Connect</a>
+    </f:then>
+    <f:else>
+        Invalid OpenID Connect configuration
+    </f:else>
+</f:if>
+```
+
+See also `Resources/Private/Templates/Login/Login.html` as reference.
+
 ## Direct OIDC Login
 
 If OpenID Connect is your only means of frontend login, you can use the included
@@ -174,19 +204,13 @@ final class OAuth2ProviderFactory implements OAuthProviderFactoryInterface
 }
 ```
 
-## Run acceptance tests
-The `Build` folder contains a docker compose test environment for this oidc extension. It contains:
-* TYPO3 v12 instance with ext-oidc installed
-* TYPO3 v13 instance with ext-oidc installed
-* mock oidc server
-* Playwright test runner to run acceptance tests
-* VNC Server to watch the playwright tests
+## Migration from v2 to v3
 
-To build the test environment and run the playwright tests run the following command:
-```bash
-cd Build
-docker compose up --build --exit-code-from playwright && echo "Success" || echo "Fail"
-```
+Version 3 has developed to a major rewrite of the extension.
+It gets rid of extbase dependencies, handles things as early as possible (middleware)
+and streamlines a lot of code.
+
+Please refer to the `CHANGELOG.md` for further details.
 
 ## Credits
 
